@@ -5,13 +5,21 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.sqrt
 
-data class MarketTick(
+// AUTHENTICATED_BINODEX must only be assigned by a verified live-feed adapter.
+internal enum class TickProvenance {
+    UNVERIFIED,
+    TEST_FIXTURE,
+    AUTHENTICATED_BINODEX
+}
+
+internal data class MarketTick(
     val pair: String,
     val price: Double,
-    val timestampMs: Long
+    val timestampMs: Long,
+    val provenance: TickProvenance = TickProvenance.UNVERIFIED
 )
 
-data class OhlcCandle(
+internal data class OhlcCandle(
     val startMs: Long,
     val open: Double,
     val high: Double,
@@ -20,11 +28,11 @@ data class OhlcCandle(
     val tickCount: Int
 )
 
-enum class SignalDirection { BUY, SELL }
+internal enum class SignalDirection { BUY, SELL }
 
-enum class ExpiryMode { MANUAL, AUTOMATIC }
+internal enum class ExpiryMode { MANUAL, AUTOMATIC }
 
-data class TradeExpiry(val label: String, val durationMs: Long) {
+internal data class TradeExpiry(val label: String, val durationMs: Long) {
     companion object {
         val OPTIONS = listOf(
             TradeExpiry("5 секунд", 5_000),
@@ -43,7 +51,7 @@ data class TradeExpiry(val label: String, val durationMs: Long) {
     }
 }
 
-data class TitanSignal(
+internal data class TitanSignal(
     val pair: String,
     val direction: SignalDirection,
     val entryPrice: Double,
@@ -55,12 +63,12 @@ data class TitanSignal(
     val rationale: List<String>
 )
 
-sealed interface TitanAnalysis {
+internal sealed interface TitanAnalysis {
     data class Ready(val signal: TitanSignal) : TitanAnalysis
     data class Rejected(val reason: String) : TitanAnalysis
 }
 
-class OhlcAggregator(
+internal class OhlcAggregator(
     private val intervalMs: Long = 1_000,
     private val maxCandles: Int = 600
 ) {
@@ -118,9 +126,10 @@ class OhlcAggregator(
     }
 }
 
-class TitanEngine(
+internal class TitanEngine(
     private val candleIntervalMs: Long = 1_000,
-    private val maxTicks: Int = 600
+    private val maxTicks: Int = 600,
+    private val acceptTestFixturesForUnitTests: Boolean = false
 ) {
     private val ticks = ArrayDeque<MarketTick>()
     private val candles = OhlcAggregator(candleIntervalMs, maxTicks)
@@ -147,6 +156,9 @@ class TitanEngine(
     @Synchronized
     fun onTick(tick: MarketTick): Boolean {
         val pair = activePair ?: return false
+        val sourceAllowed = tick.provenance == TickProvenance.AUTHENTICATED_BINODEX ||
+            (acceptTestFixturesForUnitTests && tick.provenance == TickProvenance.TEST_FIXTURE)
+        if (!sourceAllowed) return false
         val previous = ticks.peekLast()
         if (tick.pair != pair || !tick.price.isFinite() || tick.price <= 0 ||
             tick.timestampMs < 0 || (previous != null && tick.timestampMs <= previous.timestampMs)

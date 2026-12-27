@@ -3,7 +3,7 @@
 Android Kotlin terminal prototype. The native terminal is the launch screen; the
 official BinoDex site and diagnostics are secondary screens.
 
-Current artifact: `0.2.0-alpha.1` (debug build; not a production-signed APK).
+Current artifact: `0.2.0-alpha.2` (debug build; not a production-signed APK).
 
 ## Build and test
 
@@ -33,7 +33,9 @@ Debug APK: `app/build/outputs/apk/debug/app-debug.apk`.
 
 Model consensus is not a calibrated probability or a promise of trading
 performance. Unit-test fixtures are synthetic and are never used as app market
-data.
+data. Production `TitanEngine` instances reject unverified and test-fixture
+ticks; only an authenticated BinoDex provenance marker is accepted. No live
+adapter currently produces that marker, so the application receives no ticks.
 
 ## Not confirmed / unavailable in this build
 

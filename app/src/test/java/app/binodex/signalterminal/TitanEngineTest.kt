@@ -37,18 +37,28 @@ class TitanEngineTest {
 
     @Test
     fun rejectsInvalidPricesAndOutOfOrderTicks() {
-        val engine = TitanEngine()
+        val engine = testEngine()
         engine.selectPair("EUR/USD")
-        assertFalse(engine.onTick(MarketTick("EUR/USD", Double.NaN, 1_000)))
-        assertTrue(engine.onTick(MarketTick("EUR/USD", 1.1, 1_000)))
-        assertFalse(engine.onTick(MarketTick("EUR/USD", 1.2, 1_000)))
-        assertFalse(engine.onTick(MarketTick("GBP/USD", 1.2, 2_000)))
+        assertFalse(engine.onTick(testTick("EUR/USD", Double.NaN, 1_000)))
+        assertTrue(engine.onTick(testTick("EUR/USD", 1.1, 1_000)))
+        assertFalse(engine.onTick(testTick("EUR/USD", 1.2, 1_000)))
+        assertFalse(engine.onTick(testTick("GBP/USD", 1.2, 2_000)))
         assertEquals(1, engine.tickCount())
     }
 
     @Test
-    fun rejectsAnalysisWithoutFreshVerifiedHistory() {
+    fun productionEngineRejectsUnverifiedAndTestFixtureTicks() {
         val engine = TitanEngine()
+        engine.selectPair("EUR/USD")
+
+        assertFalse(engine.onTick(MarketTick("EUR/USD", 1.1, 1_000)))
+        assertFalse(engine.onTick(testTick("EUR/USD", 1.1, 2_000)))
+        assertEquals(0, engine.tickCount())
+    }
+
+    @Test
+    fun rejectsAnalysisWithoutFreshVerifiedHistory() {
+        val engine = testEngine()
         engine.selectPair("EUR/USD")
         assertTrue(engine.analyze(10_000, ExpiryMode.AUTOMATIC) is TitanAnalysis.Rejected)
         addRisingTicks(engine, count = 60, startMs = 100_000)
@@ -59,7 +69,7 @@ class TitanEngineTest {
 
     @Test
     fun risingMarketProducesSignalWithSeparateSignalAndTradeTimers() {
-        val engine = TitanEngine()
+        val engine = testEngine()
         engine.selectPair("EUR/USD")
         val lastTimestamp = addRisingTicks(engine, count = 120, startMs = 100_000)
 
@@ -80,7 +90,7 @@ class TitanEngineTest {
 
     @Test
     fun invalidatesSignalWhenPriceMovesPastEntryTolerance() {
-        val engine = TitanEngine()
+        val engine = testEngine()
         engine.selectPair("EUR/USD")
         val lastTimestamp = addRisingTicks(engine, count = 120, startMs = 100_000)
         val result = engine.analyze(
@@ -92,7 +102,7 @@ class TitanEngineTest {
 
         assertTrue(
             engine.onTick(
-                MarketTick(
+                testTick(
                     pair = "EUR/USD",
                     price = signal.entryPrice + signal.invalidationDistance * 2,
                     timestampMs = lastTimestamp + 1_000
@@ -105,7 +115,7 @@ class TitanEngineTest {
 
     @Test
     fun automaticExpiryIsIndependentFromSignalLifetime() {
-        val engine = TitanEngine()
+        val engine = testEngine()
         engine.selectPair("EUR/USD")
         val lastTimestamp = addRisingTicks(engine, count = 120, startMs = 100_000)
 
@@ -120,7 +130,7 @@ class TitanEngineTest {
 
     @Test
     fun changingPairClearsPriorTicksAndCandles() {
-        val engine = TitanEngine()
+        val engine = testEngine()
         engine.selectPair("EUR/USD")
         addRisingTicks(engine, count = 3, startMs = 100_000)
 
@@ -128,7 +138,7 @@ class TitanEngineTest {
 
         assertEquals(0, engine.tickCount())
         assertTrue(engine.candleSnapshot().isEmpty())
-        assertFalse(engine.onTick(MarketTick("EUR/USD", 1.1, 200_000)))
+        assertFalse(engine.onTick(testTick("EUR/USD", 1.1, 200_000)))
     }
 
     private fun addRisingTicks(
@@ -139,8 +149,13 @@ class TitanEngineTest {
         var timestamp = startMs
         repeat(count) { index ->
             timestamp = startMs + index * 500L
-            check(engine.onTick(MarketTick("EUR/USD", 1.1 + index * 0.0001, timestamp)))
+            check(engine.onTick(testTick("EUR/USD", 1.1 + index * 0.0001, timestamp)))
         }
         return timestamp
     }
+
+    private fun testEngine() = TitanEngine(acceptTestFixturesForUnitTests = true)
+
+    private fun testTick(pair: String, price: Double, timestampMs: Long) =
+        MarketTick(pair, price, timestampMs, TickProvenance.TEST_FIXTURE)
 }
