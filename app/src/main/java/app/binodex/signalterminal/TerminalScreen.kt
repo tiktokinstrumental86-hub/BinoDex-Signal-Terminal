@@ -101,12 +101,14 @@ class TerminalScreen(
         updateCountdown(System.currentTimeMillis())
     }
 
-    fun updatePlatform(
+    internal fun updatePlatform(
         nextSnapshot: PlatformSnapshot?,
         pageReady: Boolean,
         websocketConnected: Boolean = false,
         tickCount: Int = 0,
-        lastTickAt: Long? = null
+        lastTickAt: Long? = null,
+        lastTick: MarketTick? = null,
+        feedStatus: String? = null
     ) {
         snapshot = nextSnapshot
         quoteConnected = websocketConnected
@@ -190,11 +192,14 @@ class TerminalScreen(
             append("\n$expirySyncStatus")
         }
         updateMode()
-        priceValue.text = nextSnapshot?.price?.let {
+        priceValue.text = lastTick?.let {
+            "${it.price} · тик ${formatTime(it.timestampMs)}"
+        } ?: nextSnapshot?.price?.let {
             "$it · DOM-наблюдение ${formatTime(nextSnapshot.observedAt)}"
         } ?: "Цена не обнаружена"
         quoteState.text = buildString {
             append(if (websocketConnected) "WebSocket подключён" else "WebSocket: нет подтверждённого потока")
+            feedStatus?.takeIf { it.isNotBlank() }?.let { append("\nИсточник: $it") }
             append("\nТиков: $tickCount")
             append("\nПоследний тик: ")
             append(lastTickAt?.let(::formatTime) ?: "не получен")
@@ -209,6 +214,42 @@ class TerminalScreen(
             signalValue.text = "СИГНАЛ АННУЛИРОВАН"
             signalDetails.text = "Рыночные данные устарели или цена вышла из допустимого диапазона."
         }
+        updateCountdown(System.currentTimeMillis())
+    }
+
+    internal fun onMarketTick(tick: MarketTick) {
+        val activePair = snapshot?.pair ?: return
+        if (MarketValueParser.normalizePair(activePair) !=
+            MarketValueParser.normalizePair(tick.pair)
+        ) return
+        if (enginePair != activePair) {
+            engine.selectPair(activePair)
+            enginePair = activePair
+        }
+        if (!engine.onTick(tick)) return
+        val current = signal
+        if (current != null && !engine.isValid(current, System.currentTimeMillis())) {
+            signal = null
+            signalValue.text = "СИГНАЛ АННУЛИРОВАН"
+            signalDetails.text = "Цена изменилась после формирования сигнала."
+            enteredButton.isEnabled = false
+        }
+        priceValue.text = "${tick.price} · тик ${formatTime(tick.timestampMs)}"
+        updateCountdown(System.currentTimeMillis())
+    }
+
+    internal fun onMarketDataGap(reason: String) {
+        val activePair = snapshot?.pair
+        engine.clear()
+        enginePair = null
+        if (!activePair.isNullOrBlank()) {
+            engine.selectPair(activePair)
+            enginePair = activePair
+        }
+        signal = null
+        signalValue.text = "АНАЛИЗ СБРОШЕН"
+        signalDetails.text = reason
+        enteredButton.isEnabled = false
         updateCountdown(System.currentTimeMillis())
     }
 

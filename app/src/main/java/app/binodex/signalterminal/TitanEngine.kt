@@ -9,7 +9,8 @@ import kotlin.math.sqrt
 internal enum class TickProvenance {
     UNVERIFIED,
     TEST_FIXTURE,
-    AUTHENTICATED_BINODEX
+    AUTHENTICATED_BINODEX,
+    BINODEX_FIRST_PARTY_WORKER
 }
 
 internal data class MarketTick(
@@ -157,6 +158,7 @@ internal class TitanEngine(
     fun onTick(tick: MarketTick): Boolean {
         val pair = activePair ?: return false
         val sourceAllowed = tick.provenance == TickProvenance.AUTHENTICATED_BINODEX ||
+            tick.provenance == TickProvenance.BINODEX_FIRST_PARTY_WORKER ||
             (acceptTestFixturesForUnitTests && tick.provenance == TickProvenance.TEST_FIXTURE)
         if (!sourceAllowed) return false
         val previous = ticks.peekLast()

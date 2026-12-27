@@ -40,6 +40,8 @@ class MainActivity : Activity() {
     private lateinit var pageStateView: TextView
     private lateinit var pageHostView: TextView
     private lateinit var bridgeStateView: TextView
+    private lateinit var tickCountValueView: TextView
+    private lateinit var lastTickValueView: TextView
     private lateinit var pairValueView: TextView
     private lateinit var expiryValueView: TextView
     private lateinit var priceValueView: TextView
@@ -53,6 +55,11 @@ class MainActivity : Activity() {
     private var pageHost = ""
     private var latestSnapshot: PlatformSnapshot? = null
     private var probeInProgress = false
+    private val marketDataAdapter = BinoDexMarketDataAdapter()
+    private var marketBridgeInstalled = false
+    private var marketWorkerReady = false
+    private var marketWorkerPair: String? = null
+    private var marketPollInProgress = false
     private val diagnosticEvents = ArrayDeque<String>()
 
     private val probeTask = object : Runnable {
@@ -69,6 +76,26 @@ class MainActivity : Activity() {
                 terminalScreen.updateCountdown(System.currentTimeMillis())
                 mainHandler.postDelayed(this, 1_000L)
             }
+        }
+    }
+
+    private val marketBridgeTask = object : Runnable {
+        override fun run() {
+            if (!pageReady || !isExactBinoDexPage()) {
+                if (marketDataAdapter.snapshot().connection != MarketFeedConnection.WAITING_FOR_PAGE) {
+                    terminalScreen.onMarketDataGap(
+                        "BinoDex page недоступна; предыдущая история тиков сброшена."
+                    )
+                }
+                marketDataAdapter.onPageUnavailable()
+                marketBridgeInstalled = false
+                marketWorkerReady = false
+                marketWorkerPair = null
+                updateMarketFeedUi()
+            } else if (!marketPollInProgress) {
+                if (marketBridgeInstalled) pollMarketBridge() else installMarketBridge()
+            }
+            mainHandler.postDelayed(this, MARKET_POLL_INTERVAL_MS)
         }
     }
 
@@ -123,6 +150,7 @@ class MainActivity : Activity() {
         header.addView(navButton("Терминал") { showScreen(Screen.TERMINAL) })
         header.addView(navButton("BinoDex") { showScreen(Screen.BROWSER) })
         header.addView(navButton("Диагностика") { showScreen(Screen.DIAGNOSTICS) })
+        header.addView(navButton("Свернуть") { moveTaskToBack(true) })
         root.addView(header)
 
         val content = FrameLayout(this).apply {
@@ -192,6 +220,8 @@ class MainActivity : Activity() {
         pageStateView = addStatusCard(content, "WebView", pageState)
         pageHostView = addStatusCard(content, "Хост", "Не загружен")
         bridgeStateView = addStatusCard(content, "Нативный мост / WebSocket", "Не подтверждён")
+        tickCountValueView = addStatusCard(content, "Проверенные тики", "0")
+        lastTickValueView = addStatusCard(content, "Последний серверный тик", "Не получен")
 
         content.addView(sectionTitle("Рыночные данные"))
         pairValueView = addStatusCard(content, "Активная пара", NOT_DETECTED)
@@ -229,7 +259,7 @@ class MainActivity : Activity() {
         )
 
         val note = TextView(this).apply {
-            text = "Диагностика наблюдает только видимые DOM-атрибуты. По явному выбору она может нажать один точно совпадающий видимый пункт интерфейса и затем проверить состояние. Cookies/токены не читаются, WebSocket не перехватывается и не меняется. DOM-цена не является потоком тиков; сигналы заблокированы без подтверждённых реальных тиков."
+            text = "Мост запускает read-only first-party chart worker только на точном HTTPS-хосте BinoDex и передаёт его события локально в Titan Engine; сессия и секреты не экспортируются. Источник — внутренний контракт сайта, не официальный внешний API. OTC и неподтверждённые/устаревшие тики блокируются. DOM-цена не считается тиком."
             textSize = 13f
             setTextColor(COLOR_MUTED)
             setPadding(dp(12), dp(12), dp(12), dp(12))
@@ -269,6 +299,11 @@ class MainActivity : Activity() {
                     pageState = "Загрузка страницы"
                     pageHost = safeHost(url)
                     latestSnapshot = null
+                    marketBridgeInstalled = false
+                    marketWorkerReady = false
+                    marketWorkerPair = null
+                    marketDataAdapter.onPageUnavailable()
+                    terminalScreen.onMarketDataGap("Страница BinoDex перезагружается; история тиков сброшена.")
                     updateDiagnostics()
                     updateTerminal()
                     recordDiagnosticEvent("Загрузка страницы: ${pageHost.ifBlank { "хост не определён" }}")
@@ -278,9 +313,13 @@ class MainActivity : Activity() {
                     pageReady = true
                     pageState = "Страница загружена"
                     pageHost = safeHost(url)
-                    bridgeStateView.text = "Не подтверждён — WebView не показывает кадры WebSocket нативному коду"
                     updateDiagnostics()
                     recordDiagnosticEvent("Страница загружена: ${pageHost.ifBlank { "хост не определён" }}")
+                    if (isExactBinoDexPage()) {
+                        marketDataAdapter.onWorkerUnavailable(
+                            "Ожидание first-party chart worker на странице BinoDex."
+                        )
+                    }
                     if (screen != Screen.BROWSER) inspectVisibleMarketData()
                 }
 
@@ -292,6 +331,7 @@ class MainActivity : Activity() {
                     if (request?.isForMainFrame == true) {
                         pageReady = false
                         pageState = "Ошибка загрузки страницы"
+                        marketDataAdapter.onPageUnavailable()
                         updateDiagnostics()
                         updateTerminal()
                         recordDiagnosticEvent("Ошибка загрузки основной страницы, код ${error?.errorCode ?: "неизвестен"}")
@@ -306,6 +346,7 @@ class MainActivity : Activity() {
                     if (request?.isForMainFrame == true) {
                         pageReady = false
                         pageState = "HTTP ${errorResponse?.statusCode ?: "ошибка"}"
+                        marketDataAdapter.onPageUnavailable()
                         updateDiagnostics()
                         updateTerminal()
                         recordDiagnosticEvent("HTTP ${errorResponse?.statusCode ?: "ошибка"} при загрузке страницы")
@@ -320,6 +361,7 @@ class MainActivity : Activity() {
                     handler?.cancel()
                     pageReady = false
                     pageState = "Ошибка проверки TLS-сертификата"
+                    marketDataAdapter.onPageUnavailable()
                     updateDiagnostics()
                     updateTerminal()
                     recordDiagnosticEvent("TLS-проверка не пройдена; загрузка отменена")
@@ -362,6 +404,7 @@ class MainActivity : Activity() {
             }
             if (snapshot == null) {
                 latestSnapshot = null
+                syncMarketPair(null)
                 updateDiagnostics()
                 sourceValueView.text = "Не удалось разобрать результат безопасной DOM-проверки"
                 Log.w(TAG, "DOM diagnostic did not return a usable snapshot")
@@ -371,6 +414,7 @@ class MainActivity : Activity() {
             }
             val previous = latestSnapshot
             latestSnapshot = snapshot
+            syncMarketPair(snapshot.pair)
             updateDiagnostics()
             if (previous == null || previous.pair != snapshot.pair ||
                 previous.expiry != snapshot.expiry || previous.price != snapshot.price
@@ -383,6 +427,217 @@ class MainActivity : Activity() {
             }
             onComplete?.invoke()
         }
+    }
+
+    private fun installMarketBridge() {
+        if (!pageReady || !isExactBinoDexPage() || marketPollInProgress) return
+        marketPollInProgress = true
+        webView.evaluateJavascript(MARKET_BRIDGE_BOOTSTRAP) { result ->
+            marketPollInProgress = false
+            val envelope = parseMarketBridgeJson(result)
+            if (envelope == null) {
+                marketBridgeInstalled = false
+                marketDataAdapter.onWorkerUnavailable("Не удалось разобрать состояние market worker.")
+                updateMarketFeedUi()
+                return@evaluateJavascript
+            }
+            marketBridgeInstalled = envelope.optBoolean("installed")
+            if (marketBridgeInstalled) {
+                if (envelope.optBoolean("ready")) {
+                    marketWorkerReady = true
+                    marketDataAdapter.onWorkerReady()
+                    syncMarketPair(latestSnapshot?.pair)
+                }
+            } else {
+                marketDataAdapter.onWorkerUnavailable(
+                    "Chart worker не загружен. Откройте торговый график BinoDex в WebView."
+                )
+            }
+            updateMarketFeedUi()
+        }
+    }
+
+    private fun pollMarketBridge() {
+        if (!pageReady || !marketBridgeInstalled || marketPollInProgress || !isExactBinoDexPage()) return
+        marketPollInProgress = true
+        webView.evaluateJavascript(MARKET_BRIDGE_DRAIN) { result ->
+            marketPollInProgress = false
+            val envelope = parseMarketBridgeJson(result)
+            if (envelope == null || !envelope.optBoolean("installed")) {
+                if (marketDataAdapter.snapshot().connection == MarketFeedConnection.CONNECTED) {
+                    terminalScreen.onMarketDataGap(
+                        "Market worker больше не доступен; предыдущая история очищена."
+                    )
+                }
+                marketBridgeInstalled = false
+                marketWorkerReady = false
+                marketWorkerPair = null
+                marketDataAdapter.onWorkerUnavailable("Market worker больше не доступен на странице.")
+                updateMarketFeedUi()
+                return@evaluateJavascript
+            }
+            consumeMarketBridgeEnvelope(envelope)
+        }
+    }
+
+    private fun consumeMarketBridgeEnvelope(envelope: org.json.JSONObject) {
+        val previousConnection = marketDataAdapter.snapshot().connection
+        val workerError = envelope.optString("error").takeUnless { it.isBlank() || it == "null" }
+        if (workerError != null) {
+            if (previousConnection == MarketFeedConnection.CONNECTED) {
+                terminalScreen.onMarketDataGap("Market worker завершился с ошибкой; история очищена.")
+            }
+            marketDataAdapter.onWorkerUnavailable(workerError)
+            updateMarketFeedUi()
+            return
+        }
+        val ready = envelope.optBoolean("ready")
+        if (ready && !marketWorkerReady) {
+            marketWorkerReady = true
+            marketDataAdapter.onWorkerReady()
+            syncMarketPair(latestSnapshot?.pair)
+            recordDiagnosticEvent("First-party chart worker готов; секреты страницы не считываются")
+        }
+
+        val events = envelope.optJSONArray("events")
+        if (events != null) {
+            for (index in 0 until events.length()) {
+                val event = events.optJSONObject(index) ?: continue
+                if (event.optString("type") == "RECONNECT") {
+                    val downtimeMs = event.optLong("downMs", 0L).coerceAtLeast(0L)
+                    marketDataAdapter.onReconnect()
+                    terminalScreen.onMarketDataGap(
+                        "Поток восстановлен после перерыва ${downtimeMs} мс; история анализа сброшена."
+                    )
+                    recordDiagnosticEvent("Market worker восстановил соединение после ${downtimeMs} мс")
+                }
+            }
+        }
+
+        val dropped = envelope.optInt("dropped", 0)
+        if (dropped > 0) {
+            marketDataAdapter.onDataLoss("Локальная очередь потеряла $dropped рыночных событий.")
+            terminalScreen.onMarketDataGap(
+                "Очередь рыночных событий переполнена; история сброшена до поступления новых данных."
+            )
+            if (ready) marketDataAdapter.onWorkerReady()
+            recordDiagnosticEvent("Очередь market worker потеряла $dropped событий; история очищена")
+        }
+
+        val open = envelope.optBoolean("open")
+        val reconnecting = envelope.optBoolean("reconnecting")
+        marketDataAdapter.updateConnection(open = open, reconnecting = reconnecting)
+
+        if (events != null) {
+            for (index in 0 until events.length()) {
+                val event = events.optJSONObject(index) ?: continue
+                if (event.optString("type") != "DATA") continue
+                val payload = event.optJSONObject("payload") ?: continue
+                val tick = marketDataAdapter.acceptTick(
+                    symbol = payload.optString("symbol"),
+                    price = payload.optDouble("price", Double.NaN),
+                    timestampMs = payload.optLong("timestamp", -1L),
+                    receivedAtMs = System.currentTimeMillis()
+                ) ?: continue
+                Log.d(
+                    TAG,
+                    "Market tick pair=${tick.pair.take(40)} price=${tick.price} timestamp=${tick.timestampMs}"
+                )
+                terminalScreen.onMarketTick(tick)
+            }
+        }
+
+        val currentConnection = marketDataAdapter.snapshot().connection
+        if (currentConnection != previousConnection) {
+            recordDiagnosticEvent("Состояние market worker: ${marketConnectionLabel()}")
+        }
+        updateMarketFeedUi()
+    }
+
+    private fun syncMarketPair(pair: String?) {
+        val previousFeed = marketDataAdapter.snapshot()
+        val desiredSymbol = marketDataAdapter.selectPair(pair)
+        if (desiredSymbol != null && marketWorkerReady &&
+            previousFeed.error?.contains("otc=false") == true
+        ) {
+            marketDataAdapter.onWorkerReady()
+        }
+        if (!marketBridgeInstalled || desiredSymbol == marketWorkerPair) {
+            updateMarketFeedUi()
+            return
+        }
+        val quotedSymbol = org.json.JSONObject.quote(desiredSymbol.orEmpty())
+        webView.evaluateJavascript(
+            """(() => { const bridge = window.$MARKET_BRIDGE_KEY; if (!bridge || !bridge.setPair) return false; bridge.setPair($quotedSymbol || null); return true; })()"""
+        ) { result ->
+            val sent = result == "true"
+            if (sent) {
+                marketWorkerPair = desiredSymbol
+                recordDiagnosticEvent(
+                    if (desiredSymbol == null) "Подписка worker снята: пара не подтверждена или OTC"
+                    else "Подписка worker запрошена для подтверждённой DOM-пары $desiredSymbol"
+                )
+            } else {
+                marketDataAdapter.onWorkerUnavailable("Не удалось передать пару в first-party worker.")
+            }
+            updateMarketFeedUi()
+        }
+    }
+
+    private fun parseMarketBridgeJson(encodedResult: String?): org.json.JSONObject? {
+        if (encodedResult.isNullOrBlank() || encodedResult == "null") return null
+        return try {
+            val decoded = JSONTokener(encodedResult).nextValue() as? String ?: return null
+            org.json.JSONObject(decoded)
+        } catch (error: JSONException) {
+            Log.w(TAG, "Market bridge returned invalid JSON", error)
+            recordDiagnosticEvent("Ошибка разбора ответа market bridge")
+            null
+        }
+    }
+
+    private fun updateMarketFeedUi() {
+        val feed = marketDataAdapter.snapshot()
+        if (::bridgeStateView.isInitialized) bridgeStateView.text = marketConnectionLabel()
+        if (::tickCountValueView.isInitialized) tickCountValueView.text = feed.tickCount.toString()
+        if (::lastTickValueView.isInitialized) {
+            lastTickValueView.text = feed.lastTick?.let {
+                "${it.pair} · ${it.price} · ${formatTime(it.timestampMs)}"
+            } ?: feed.error ?: "Не получен"
+        }
+        if (::priceValueView.isInitialized) {
+            priceValueView.text = feed.lastTick?.let {
+                "${it.price} · server tick ${formatTime(it.timestampMs)}"
+            } ?: latestSnapshot?.price?.let {
+                "$it · DOM-наблюдение, не тик"
+            } ?: NOT_DETECTED
+        }
+        if (::sourceValueView.isInitialized) {
+            sourceValueView.text = if (feed.lastTick != null) {
+                "BinoDex first-party chart worker; server timestamp"
+            } else {
+                latestSnapshot?.source ?: "DOM-наблюдение; реальный тик ещё не получен"
+            }
+        }
+        updateTerminal()
+    }
+
+    private fun marketConnectionLabel(): String {
+        val feed = marketDataAdapter.snapshot()
+        val state = when (feed.connection) {
+            MarketFeedConnection.WAITING_FOR_PAGE -> "Ожидание страницы BinoDex"
+            MarketFeedConnection.WAITING_FOR_WORKER -> "Ожидание chart worker"
+            MarketFeedConnection.CONNECTING -> "Market worker подключается"
+            MarketFeedConnection.CONNECTED -> "Market worker подключён"
+            MarketFeedConnection.RECONNECTING -> "Market worker переподключается"
+            MarketFeedConnection.ERROR -> "Market worker недоступен"
+        }
+        return feed.error?.let { "$state · $it" } ?: state
+    }
+
+    private fun isExactBinoDexPage(): Boolean {
+        val uri = Uri.parse(webView.url.orEmpty())
+        return uri.scheme == "https" && uri.host == BINODEX_HOST
     }
 
     private fun openPlatformPicker(kind: SelectionKind) {
@@ -612,21 +867,47 @@ class MainActivity : Activity() {
         val snapshot = latestSnapshot
         pairValueView.text = snapshot?.pair ?: NOT_DETECTED
         expiryValueView.text = snapshot?.expiry ?: NOT_DETECTED
-        priceValueView.text = snapshot?.price ?: NOT_DETECTED
-        sourceValueView.text = snapshot?.source ?: "Видимые DOM-атрибуты; официальный native bridge не подтверждён"
+        val feed = marketDataAdapter.snapshot()
+        priceValueView.text = feed.lastTick?.price?.toString() ?: snapshot?.price ?: NOT_DETECTED
+        sourceValueView.text = if (feed.lastTick != null) {
+            "BinoDex first-party chart worker; server timestamp"
+        } else {
+            snapshot?.source ?: "DOM-наблюдение; реальный тик ещё не получен"
+        }
         if (snapshot == null) refreshedValueView.text = "Нет актуального DOM-наблюдения"
         else updateRefreshedTime(snapshot.observedAt)
+        if (::bridgeStateView.isInitialized) bridgeStateView.text = marketConnectionLabel()
+        if (::tickCountValueView.isInitialized) tickCountValueView.text = feed.tickCount.toString()
+        if (::lastTickValueView.isInitialized) {
+            lastTickValueView.text = feed.lastTick?.let {
+                "${it.pair} · ${it.price} · ${formatTime(it.timestampMs)}"
+            } ?: feed.error ?: "Не получен"
+        }
+        if (::priceValueView.isInitialized) {
+            priceValueView.text =
+                feed.lastTick?.price?.toString() ?: latestSnapshot?.price ?: NOT_DETECTED
+        }
+        if (::sourceValueView.isInitialized) {
+            sourceValueView.text = if (feed.lastTick != null) {
+                "BinoDex first-party chart worker; server timestamp"
+            } else {
+                latestSnapshot?.source ?: "DOM-наблюдение; реальный тик ещё не получен"
+            }
+        }
         updateTerminal()
     }
 
     private fun updateTerminal() {
         if (!::terminalScreen.isInitialized) return
+        val feed = marketDataAdapter.snapshot()
         terminalScreen.updatePlatform(
             nextSnapshot = latestSnapshot,
             pageReady = pageReady,
-            websocketConnected = false,
-            tickCount = 0,
-            lastTickAt = null
+            websocketConnected = feed.connection == MarketFeedConnection.CONNECTED,
+            tickCount = feed.tickCount,
+            lastTickAt = feed.lastTick?.timestampMs,
+            lastTick = feed.lastTick,
+            feedStatus = marketConnectionLabel()
         )
     }
 
@@ -722,12 +1003,15 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         webView.onResume()
+        mainHandler.removeCallbacks(marketBridgeTask)
+        mainHandler.post(marketBridgeTask)
         if (screen != Screen.BROWSER) showScreen(screen)
     }
 
     override fun onPause() {
         mainHandler.removeCallbacks(probeTask)
         mainHandler.removeCallbacks(terminalTimerTask)
+        mainHandler.removeCallbacks(marketBridgeTask)
         webView.onPause()
         super.onPause()
     }
@@ -740,6 +1024,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(probeTask)
         mainHandler.removeCallbacks(terminalTimerTask)
+        mainHandler.removeCallbacks(marketBridgeTask)
         webView.stopLoading()
         webView.removeAllViews()
         webView.destroy()
@@ -760,12 +1045,141 @@ class MainActivity : Activity() {
         private const val BINODEX_HOST = "binodex.app"
         private const val BINODEX_URL = "https://binodex.app/"
         private const val PROBE_INTERVAL_MS = 2_000L
+        private const val MARKET_POLL_INTERVAL_MS = 400L
+        private const val MARKET_BRIDGE_KEY = "__binoDexSignalTerminalBridge"
         private const val MAX_LOG_EVENTS = 12
         private const val NOT_DETECTED = "Не обнаружено"
         private val COLOR_BACKGROUND = Color.rgb(16, 24, 39)
         private val COLOR_HEADER = Color.rgb(19, 30, 48)
         private val COLOR_PANEL = Color.rgb(27, 40, 60)
         private val COLOR_MUTED = Color.rgb(163, 177, 198)
+
+        private val MARKET_BRIDGE_BOOTSTRAP = """
+            (() => {
+              const key = '$MARKET_BRIDGE_KEY';
+              if (location.origin !== 'https://binodex.app') {
+                return JSON.stringify({ installed: false, status: 'origin-rejected' });
+              }
+              const existing = window[key];
+              if (existing && existing.worker) {
+                return JSON.stringify({ installed: true, ready: existing.ready });
+              }
+              const workerEntry = performance.getEntriesByType('resource')
+                .map(entry => entry.name)
+                .map(name => {
+                  try { return new URL(name, location.href); } catch { return null; }
+                })
+                .find(url => url && url.origin === location.origin &&
+                  /^\/assets\/marketStream\.worker-[A-Za-z0-9_-]+\.js$/.test(url.pathname));
+              if (!workerEntry) {
+                window[key] = {
+                  status: 'worker-not-loaded',
+                  drain: () => JSON.stringify({
+                    installed: false, status: 'worker-not-loaded'
+                  })
+                };
+                return JSON.stringify({ installed: false, status: 'worker-not-loaded' });
+              }
+              const bridge = {
+                worker: null,
+                ready: false,
+                open: false,
+                reconnecting: false,
+                hasConnected: false,
+                status: 'loading',
+                error: null,
+                desiredSymbol: null,
+                queue: [],
+                dropped: 0,
+                setPair(symbol) {
+                  const next = typeof symbol === 'string' && symbol.trim()
+                    ? symbol.trim() : null;
+                  if (next === this.desiredSymbol) return;
+                  const previous = this.desiredSymbol;
+                  this.desiredSymbol = next;
+                  if (!this.ready) return;
+                  if (previous) this.worker.postMessage({ type: 'UNWATCH', symbol: previous });
+                  if (next) this.worker.postMessage({ type: 'WATCH', symbol: next });
+                },
+                push(event) {
+                  this.queue.push(event);
+                  if (this.queue.length > 512) {
+                    this.queue.shift();
+                    this.dropped++;
+                  }
+                },
+                drain() {
+                  const result = {
+                    installed: true,
+                    ready: this.ready,
+                    open: this.open,
+                    reconnecting: this.reconnecting,
+                    status: this.status,
+                    error: this.error,
+                    expectedSymbol: this.desiredSymbol,
+                    events: this.queue,
+                    dropped: this.dropped
+                  };
+                  this.queue = [];
+                  this.dropped = 0;
+                  return JSON.stringify(result);
+                }
+              };
+              window[key] = bridge;
+              try {
+                bridge.worker = new Worker(workerEntry.href);
+                bridge.worker.onmessage = event => {
+                  const message = event.data || {};
+                  if (message.type === 'READY') {
+                    bridge.ready = true;
+                    bridge.status = 'ready';
+                    bridge.worker.postMessage({
+                      type: 'OPEN', domain: 'api-coins.binodex.app'
+                    });
+                    if (bridge.desiredSymbol) {
+                      bridge.worker.postMessage({
+                        type: 'WATCH', symbol: bridge.desiredSymbol
+                      });
+                    }
+                  } else if (message.type === 'STATUS') {
+                    bridge.open = message.open === true;
+                    bridge.reconnecting = !bridge.open && bridge.hasConnected;
+                    if (bridge.open) bridge.hasConnected = true;
+                    bridge.status = bridge.open
+                      ? 'connected' : (bridge.reconnecting ? 'reconnecting' : 'connecting');
+                  } else if (message.type === 'RECONNECT') {
+                    bridge.push({
+                      type: 'RECONNECT',
+                      downMs: Number(message.downMs) || 0
+                    });
+                  } else if (message.type === 'DATA') {
+                    bridge.push({ type: 'DATA', payload: message.payload });
+                  }
+                };
+                bridge.worker.onerror = () => {
+                  bridge.status = 'error';
+                  bridge.error = 'Chart worker failed to load or run.';
+                  bridge.open = false;
+                };
+                return JSON.stringify({ installed: true, ready: false, status: 'loading' });
+              } catch (error) {
+                bridge.status = 'error';
+                bridge.error = 'Chart worker could not be started.';
+                return JSON.stringify({
+                  installed: false, status: 'error', error: bridge.error
+                });
+              }
+            })()
+        """.trimIndent()
+
+        private val MARKET_BRIDGE_DRAIN = """
+            (() => {
+              const bridge = window.$MARKET_BRIDGE_KEY;
+              return bridge && typeof bridge.drain === 'function'
+                ? bridge.drain()
+                : JSON.stringify({ installed: false, status: 'missing' });
+            })()
+        """.trimIndent()
 
         private val DOM_PROBE = """
             (() => {
